@@ -1,1 +1,78 @@
+name: Build unsigned IPA
 
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select newest Xcode
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - name: Install XcodeGen
+        run: |
+          brew install xcodegen || true
+          xcodegen --version || true
+
+      - name: Regenerate Xcode project from project.yml
+        run: |
+          # project.yml is the source of truth; regenerating avoids a stale .xcodeproj
+          xcodegen generate
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Build Reloc (no code signing)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project Reloc.xcodeproj \
+            -target Reloc \
+            -configuration Release \
+            -sdk iphoneos \
+            CONFIGURATION_BUILD_DIR="$PWD/build/out" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          set -euo pipefail
+          APP="build/out/Reloc.app"
+          test -d "$APP" || { echo "::error::Build product missing at $APP"; exit 1; }
+
+          rm -rf build/Payload build/Reloc-unsigned.ipa
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+
+          echo "Bundle ID: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$APP/Info.plist")"
+          echo "Version:   $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+
+          if [ -f "$APP/MFi/certificate.p7b" ] && [ -f "$APP/MFi/identity.pk8" ]; then
+            echo "MFi credentials: PRESENT"
+          else
+            echo "::warning::MFi credentials MISSING - the app installs and opens, but accessory authentication (actual location injection) will fail."
+          fi
+
+          cd build
+          zip -qry Reloc-unsigned.ipa Payload
+          ls -lh Reloc-unsigned.ipa
+
+      - name: Upload IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: Reloc-unsigned-ipa
+          path: build/Reloc-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 14
